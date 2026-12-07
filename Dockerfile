@@ -269,6 +269,9 @@ ENV RAILS_ENV=production \
     GRPC_HOST=127.0.0.1 \
     GRPC_ALLOW_INSECURE=true \
     RUBYOPT="--yjit --yjit-exec-mem-size=2 --yjit-call-threshold=1 --yjit-cold-threshold=1000000 --yjit-code-gc"
+# Commit SHA served at /version so CI can confirm this image is live before pruning B2 assets.
+# File rather than ENV: nginx/Passenger doesn't pass container env to the app by default.
+RUN printf '%s\n' "${ASSETS_BUILD_ID}" > /home/app/webapp/REVISION && chmod 644 /home/app/webapp/REVISION
 CMD ["/usr/local/bin/entrypoint-with-mimalloc.sh"]
 
 # Expose application ports (HTTP and gRPC)
