@@ -513,6 +513,7 @@ jobs:
                     --provenance=false \
                     --sbom=false \
                     --push \
+                    --build-arg ASSETS_BUILD_ID=${{ github.sha }} \
                     -t quay.io/georgebaskervil/libreverse:legacy .
 
             # The image is already in Quay, so this scans the pushed image (non-blocking, as before).
@@ -540,17 +541,37 @@ jobs:
             - name: Trigger Coolify Redeploy
               id: deploy
               # Coolify rejects GET on /api/v1/deploy. Require a deployment_uuid so a rejected or
-              # no-op deploy fails here — B2 upload has already pruned the old build's assets.
+              # no-op deploy fails here instead of passing silently.
+              env:
+                  COOLIFY_API_TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+                  COOLIFY_DEPLOY_UUID: ${{ secrets.COOLIFY_DEPLOY_UUID }}
               run: |
                   set -euo pipefail
-                  resp=$(curl -fsS -X POST "https://c.geor.me/api/v1/deploy?uuid=${{ secrets.COOLIFY_DEPLOY_UUID }}&force=false" \
+                  resp=$(curl -fsS -X POST "https://c.geor.me/api/v1/deploy?uuid=${COOLIFY_DEPLOY_UUID}&force=false" \
                     -H "Content-Type: application/json" \
-                    -H "authorization: Bearer ${{ secrets.COOLIFY_API_TOKEN }}")
+                    -H "authorization: Bearer ${COOLIFY_API_TOKEN}")
                   echo "$resp"
-                  grep -q '"deployment_uuid"' <<<"$resp" || { echo "::error::Coolify did not queue a deployment"; exit 1; }
+                  uuid=$(jq -r '.deployments[0].deployment_uuid // empty' <<<"$resp")
+                  [ -n "$uuid" ] || { echo "::error::Coolify did not queue a deployment"; exit 1; }
+                  echo "uuid=$uuid" >>"$GITHUB_OUTPUT"
 
-            - name: Wait for deploy
-              run: sleep 90
+            - name: Wait for Coolify deployment to finish
+              env:
+                  COOLIFY_API_TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+                  DEPLOYMENT_UUID: ${{ steps.deploy.outputs.uuid }}
+              run: |
+                  set -euo pipefail
+                  for i in $(seq 1 80); do
+                    status=$(curl -fsS "https://c.geor.me/api/v1/deployments/${DEPLOYMENT_UUID}" \
+                      -H "authorization: Bearer ${COOLIFY_API_TOKEN}" | jq -r '.status // "unknown"') || status="unreachable"
+                    echo "deployment ${DEPLOYMENT_UUID}: ${status}"
+                    case "$status" in
+                      finished) exit 0 ;;
+                      failed|cancelled*|error) echo "::error::Coolify deployment ${status}"; exit 1 ;;
+                    esac
+                    sleep 15
+                  done
+                  echo "::error::Timed out waiting for Coolify deployment"; exit 1
 
             - name: Bypass Cloudflare for health check
               uses: ./.github/actions/bypass-cloudflare
@@ -575,6 +596,14 @@ jobs:
                   done
                   echo "::error::Smoke check failed for $URL"
                   exit 1
+
+            # Only after the new container is confirmed live: drop assets no recent deploy references.
+            - name: Prune stale B2 assets
+              env:
+                  B2_ASSETS_KEY_ID: ${{ secrets.B2_ASSETS_KEY_ID }}
+                  B2_ASSETS_SECRET: ${{ secrets.B2_ASSETS_SECRET }}
+                  B2_ASSETS_BUCKET: libreverse-legacy-assets
+              run: scripts/b2-prune-assets.sh "${{ github.sha }}"
 
             - name: Auto-revert failed deploy
               # Never revert a revert: that would re-land the commit that was just rolled back.

@@ -64,6 +64,36 @@ class B2AssetsStorageTest < ActiveSupport::TestCase
     )
   end
 
+  test "record_build_keys! writes the sorted key list outside the vite/ prefix" do
+    calls = []
+    client = Object.new
+    client.define_singleton_method(:put_object) { |**kwargs| calls << kwargs }
+
+    B2AssetsStorage.stub(:client, client) do
+      key = B2AssetsStorage.record_build_keys!(%w[vite/assets/b.js vite/assets/a.js], build_id: "abc123")
+
+      assert_equal "vite-builds/abc123.txt", key
+    end
+
+    assert_equal 1, calls.size
+    assert_equal "vite-builds/abc123.txt", calls.first[:key]
+    assert_equal "vite/assets/a.js\nvite/assets/b.js\n", calls.first[:body]
+    assert_not calls.first[:key].start_with?("#{B2AssetsStorage::PREFIX}/")
+  end
+
+  test "record_build_keys! skips without a build id" do
+    client = Object.new
+    client.define_singleton_method(:put_object) { |**| flunk "should not upload a record" }
+
+    B2AssetsStorage.stub(:client, client) do
+      assert_nil B2AssetsStorage.record_build_keys!(%w[vite/assets/a.js], build_id: " ")
+    end
+  end
+
+  test "upload never deletes objects from the bucket" do
+    assert_not B2AssetsStorage.respond_to?(:prune_stale_objects!, true)
+  end
+
   test "configured? is false without credentials" do
     original_key = ENV["B2_ASSETS_KEY_ID"]
     original_secret = ENV["B2_ASSETS_SECRET"]
