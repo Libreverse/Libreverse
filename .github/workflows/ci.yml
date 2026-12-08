@@ -486,42 +486,37 @@ jobs:
                   username: ${{ secrets.QUAY_USERNAME }}
                   password: ${{ secrets.QUAY_PASSWORD }}
 
-            # Hosted runners have ~14 GB free. This image (54 layers, gem bundle, node_modules, ~4k Vite
-            # assets) was killed with SIGTERM (exit 143) twice at `exporting layers`, 3 minutes in, and the
-            # runner skipped its own post steps: what a full disk looks like. Free the preinstalled
-            # toolchains first; df before/after is the evidence either way.
-            - name: Free runner disk space
-              run: |
-                  df -h /
-                  sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
-                  sudo docker image prune --all --force || true
-                  df -h /
+            # Build with BuildKit in its own container and push straight to Quay. Exporting through
+            # `docker build` made dockerd grow from ~100 MB to ~14.7 GB within ~90 s of `exporting layers`
+            # on the 16 GB runner until the runner service shut down ("The runner has received a shutdown
+            # signal", exit 143/137; sampled in a diagnostic run, disk was never the issue: 86 GB free).
+            # The same 1.2 GB image exports in under 3.5 GB through the container driver.
+            # --provenance/--sbom=false keep the tag a plain single-platform manifest, as `docker push`
+            # made it (buildx otherwise pushes an OCI index with an extra attestation manifest).
+            - name: Set up BuildKit
+              run: docker buildx create --name deploy --driver docker-container --use
 
-            - name: Build Docker image
+            - name: Build and push Docker image
               env:
-                  DOCKER_BUILDKIT: "1"
                   TIDB_HOST: ${{ secrets.TIDB_HOST }}
                   TIDB_USERNAME: ${{ secrets.TIDB_USERNAME }}
                   TIDB_PASSWORD: ${{ secrets.TIDB_PASSWORD }}
                   B2_ASSETS_KEY_ID: ${{ secrets.B2_ASSETS_KEY_ID }}
                   B2_ASSETS_SECRET: ${{ secrets.B2_ASSETS_SECRET }}
               run: |
-                  docker build \
+                  docker buildx build \
                     --secret id=tidb_host,env=TIDB_HOST \
                     --secret id=tidb_username,env=TIDB_USERNAME \
                     --secret id=tidb_password,env=TIDB_PASSWORD \
                     --secret id=b2_key_id,env=B2_ASSETS_KEY_ID \
                     --secret id=b2_secret,env=B2_ASSETS_SECRET \
+                    --provenance=false \
+                    --sbom=false \
+                    --push \
+                    --build-arg ASSETS_BUILD_ID=${{ github.sha }} \
                     -t quay.io/georgebaskervil/libreverse:legacy .
 
-            - name: Docker build diagnostics
-              if: failure()
-              run: |
-                  df -h / || true
-                  free -m || true
-                  docker system df || true
-                  sudo dmesg | tail -n 40 || true
-
+            # The image is already in Quay, so this scans the pushed image (non-blocking, as before).
             - name: Snyk container test
               continue-on-error: true
               env:
@@ -543,18 +538,22 @@ jobs:
                   fi
                   snyk "${args[@]}"
 
-            - name: Push to Quay.io
-              run: docker push quay.io/georgebaskervil/libreverse:legacy
-
             - name: Trigger Coolify Redeploy
               id: deploy
+              # Coolify rejects GET on /api/v1/deploy. Require a deployment_uuid so a rejected or
+              # no-op deploy fails here instead of passing silently.
+              env:
+                  COOLIFY_API_TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+                  COOLIFY_DEPLOY_UUID: ${{ secrets.COOLIFY_DEPLOY_UUID }}
               run: |
-                  curl -fsS -X GET "https://c.geor.me/api/v1/deploy?uuid=${{ secrets.COOLIFY_DEPLOY_UUID }}&force=false" \
+                  set -euo pipefail
+                  resp=$(curl -fsS -X POST "https://c.geor.me/api/v1/deploy?uuid=${COOLIFY_DEPLOY_UUID}&force=false" \
                     -H "Content-Type: application/json" \
-                    -H "authorization: Bearer ${{ secrets.COOLIFY_API_TOKEN }}"
-
-            - name: Wait for deploy
-              run: sleep 90
+                    -H "authorization: Bearer ${COOLIFY_API_TOKEN}")
+                  echo "$resp"
+                  uuid=$(jq -r '.deployments[0].deployment_uuid // empty' <<<"$resp")
+                  [ -n "$uuid" ] || { echo "::error::Coolify did not queue a deployment"; exit 1; }
+                  echo "uuid=$uuid" >>"$GITHUB_OUTPUT"
 
             - name: Bypass Cloudflare for health check
               uses: ./.github/actions/bypass-cloudflare
@@ -562,13 +561,30 @@ jobs:
                   cf_zone_id: ${{ secrets.CLOUDFLARE_ZONE_ID }}
                   cf_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
+            # The Coolify token can queue deploys but not read their status (403), so wait until the
+            # live site reports this commit's SHA: proof the new container is serving traffic.
+            - name: Wait for the new container to go live
+              env:
+                  DEPLOY_HEALTH_URL: ${{ vars.DEPLOY_HEALTH_URL }}
+              run: |
+                  set -euo pipefail
+                  health="${DEPLOY_HEALTH_URL:-https://georbreverse.geor.me/up}"
+                  url="${health%/up}/version"
+                  for i in $(seq 1 80); do
+                    live=$(curl -sS --max-time 15 "${url}?ci=${{ github.run_id }}-$i" || true)
+                    echo "attempt $i: live version ${live:0:40}"
+                    [ "$live" = "${{ github.sha }}" ] && exit 0
+                    sleep 15
+                  done
+                  echo "::error::${url} never served ${{ github.sha }} (Coolify deployment ${{ steps.deploy.outputs.uuid }})"; exit 1
+
             - name: Smoke check /up
               id: smoke
               env:
                   DEPLOY_HEALTH_URL: ${{ vars.DEPLOY_HEALTH_URL }}
               run: |
                   set -euo pipefail
-                  URL="${DEPLOY_HEALTH_URL:-https://libreverse-legacy.geor.me/up}"
+                  URL="${DEPLOY_HEALTH_URL:-https://georbreverse.geor.me/up}"
                   for i in 1 2 3; do
                     if curl -fsS --max-time 30 "$URL" >/dev/null; then
                       echo "Health check passed: $URL"
@@ -579,6 +595,14 @@ jobs:
                   done
                   echo "::error::Smoke check failed for $URL"
                   exit 1
+
+            # Only after the new container is confirmed live: drop assets no recent deploy references.
+            - name: Prune stale B2 assets
+              env:
+                  B2_ASSETS_KEY_ID: ${{ secrets.B2_ASSETS_KEY_ID }}
+                  B2_ASSETS_SECRET: ${{ secrets.B2_ASSETS_SECRET }}
+                  B2_ASSETS_BUCKET: libreverse-legacy-assets
+              run: scripts/b2-prune-assets.sh "${{ github.sha }}"
 
             - name: Auto-revert failed deploy
               # Never revert a revert: that would re-land the commit that was just rolled back.
@@ -592,5 +616,5 @@ jobs:
                   git revert --no-edit HEAD
                   git push origin main
                   gh label create dependabot-paused --color B60205 2>/dev/null || true
-                  curl -fsS -X GET "https://c.geor.me/api/v1/deploy?uuid=${{ secrets.COOLIFY_DEPLOY_UUID }}&force=false" \
+                  curl -fsS -X POST "https://c.geor.me/api/v1/deploy?uuid=${{ secrets.COOLIFY_DEPLOY_UUID }}&force=false" \
                     -H "authorization: Bearer ${{ secrets.COOLIFY_API_TOKEN }}"

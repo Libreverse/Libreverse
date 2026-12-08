@@ -24,6 +24,14 @@ Rails.application.routes.draw do
   # Can be used by load balancers and uptime monitors to verify that the app is live.
   get "up" => "rails/health#show", as: :rails_health_check
 
+  # Build SHA of the running image (public repo, not sensitive), from the REVISION file baked in
+  # at build time. CI polls this to know the new container is live before pruning B2 assets.
+  get "version", to: proc {
+    revision = Rails.root.join("REVISION")
+    sha = revision.file? ? revision.read.strip : ""
+    [200, { "content-type" => "text/plain", "cache-control" => "no-store" }, [sha.presence || "unknown"]]
+  }
+
   # Mount ActionCable for real-time features
   mount ActionCable.server => "/cable"
 

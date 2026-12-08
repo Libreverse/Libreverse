@@ -1,0 +1,9 @@
+[
+  {
+    "name": "websocket-driver",
+    "version": "0.9.2",
+    "sha256": "e209b7fc987347ece48aec8ef724f6281ae8d3c540bf018f2cfb84923339f576",
+    "reason": "Fixes SNYK-RUBY-WEBSOCKETDRIVER-23786734 (high). Reviewed 2026-12-08: sole owner jcoglan, checksum matches, native ext unchanged since 0.8.2, Ruby diff is buffer/max_length hardening only; handshake smoke-tested.",
+    "expires": "2026-12-09"
+  }
+]

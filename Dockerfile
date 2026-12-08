@@ -162,6 +162,9 @@ RUN --mount=type=secret,id=tidb_host \
 # Must run with RAILS_ENV=production: the production image omits development gems
 # (e.g. listen), so booting the default development env fails. Production boot also
 # loads models that touch the DB at class-load, so TiDB secrets are mounted too.
+# Upload never deletes: CI prunes stale assets after the deploy is confirmed live, using
+# the key list recorded under ASSETS_BUILD_ID (scripts/b2-prune-assets.sh).
+ARG ASSETS_BUILD_ID=""
 RUN --mount=type=secret,id=tidb_host \
     --mount=type=secret,id=tidb_username \
     --mount=type=secret,id=tidb_password \
@@ -169,6 +172,7 @@ RUN --mount=type=secret,id=tidb_host \
     --mount=type=secret,id=b2_secret \
     B2_ASSETS_KEY_ID="$(cat /run/secrets/b2_key_id 2>/dev/null || true)" \
     B2_ASSETS_SECRET="$(cat /run/secrets/b2_secret 2>/dev/null || true)" \
+    ASSETS_BUILD_ID="${ASSETS_BUILD_ID}" \
     bash -lc 'source /usr/local/rvm/scripts/rvm \
     && rvm use default \
     && export TIDB_HOST=$(cat /run/secrets/tidb_host) \
@@ -265,6 +269,9 @@ ENV RAILS_ENV=production \
     GRPC_HOST=127.0.0.1 \
     GRPC_ALLOW_INSECURE=true \
     RUBYOPT="--yjit --yjit-exec-mem-size=2 --yjit-call-threshold=1 --yjit-cold-threshold=1000000 --yjit-code-gc"
+# Commit SHA served at /version so CI can confirm this image is live before pruning B2 assets.
+# File rather than ENV: nginx/Passenger doesn't pass container env to the app by default.
+RUN printf '%s\n' "${ASSETS_BUILD_ID}" > /home/app/webapp/REVISION && chmod 644 /home/app/webapp/REVISION
 CMD ["/usr/local/bin/entrypoint-with-mimalloc.sh"]
 
 # Expose application ports (HTTP and gRPC)

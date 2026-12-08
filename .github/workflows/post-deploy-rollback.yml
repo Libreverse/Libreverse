@@ -35,5 +35,5 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git revert --no-edit "${{ inputs.revert_sha }}"
           git push origin main
-          curl -fsS -X GET "https://c.geor.me/api/v1/deploy?uuid=${{ secrets.COOLIFY_DEPLOY_UUID }}&force=false" \
+          curl -fsS -X POST "https://c.geor.me/api/v1/deploy?uuid=${{ secrets.COOLIFY_DEPLOY_UUID }}&force=false" \
             -H "authorization: Bearer ${{ secrets.COOLIFY_API_TOKEN }}"
