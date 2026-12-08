@@ -1,0 +1,85 @@
+name: Security maintenance guard
+
+# Required status check "security-maintenance-guard" (ruleset "dependabot merge stuff").
+# PRs need no human approval, so this is what stops a security-maintenance/* PR (opened by the
+# weekly cloud routine) from merging if it changes anything beyond lockfiles / dependency
+# version strings. Every other PR gets an immediate success.
+#
+# pull_request_target runs this file from the base branch, so a PR cannot edit the guard that
+# judges it; the PR's code is never checked out or executed. The result is posted as a commit
+# status on the PR head SHA so it can be a required check.
+
+on:
+    pull_request_target:
+        types: [opened, synchronize, reopened]
+
+permissions:
+    contents: read
+    pull-requests: read
+    statuses: write
+
+jobs:
+    guard:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: ${{ github.event.pull_request.base.sha }}
+                  fetch-depth: 1
+
+            - name: Validate and report status
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  GH_REPO: ${{ github.repository }}
+                  PR_NUMBER: ${{ github.event.pull_request.number }}
+                  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+                  HEAD_REF: ${{ github.event.pull_request.head.ref }}
+                  HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+              run: |
+                  set -euo pipefail
+                  report() {
+                    gh api "repos/$GH_REPO/statuses/$HEAD_SHA" \
+                      -f state="$1" -f context="security-maintenance-guard" -f description="${2:0:139}" \
+                      -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
+                  }
+                  fail() { echo "::error::$1"; report failure "$1"; exit 1; }
+
+                  case "$HEAD_REF" in
+                    security-maintenance/*) ;;
+                    *) report success "Not a security-maintenance PR"; exit 0 ;;
+                  esac
+                  report pending "Checking the PR only changes lockfiles and dependency versions"
+                  trap 'report failure "Guard errored; see the workflow run" || true' ERR
+
+                  [ "$HEAD_REPO" = "$GH_REPO" ] || fail "security-maintenance/* PRs must come from this repository"
+
+                  # Fetch first so a gh failure aborts (set -e) instead of being swallowed by a pipeline.
+                  files=$(gh pr diff "$PR_NUMBER" --name-only)
+                  patch=$(gh pr diff "$PR_NUMBER")
+                  while IFS= read -r f; do
+                    case "$f" in
+                      Gemfile.lock|bun.lock|package.json) ;;
+                      *) fail "Changes $f; only Gemfile.lock, bun.lock and package.json are allowed" ;;
+                    esac
+                  done <<< "$files"
+
+                  # Added lines must not introduce git/URL/path sources or a custom registry.
+                  suspect=$(printf '%s\n' "$patch" | grep -E '^\+[^+]' | grep -E '(https?://|git\+|github:|file:|link:|workspace:|git@|remote:|revision:|npm:|jsr:)' || true)
+                  [ -z "$suspect" ] || fail "Diff adds a URL, alias or non-registry source"
+
+                  # package.json: only dependency version strings may change (no scripts, overrides, added/removed keys).
+                  if grep -qx 'package.json' <<< "$files"; then
+                    norm='(.dependencies, .devDependencies) |= (if . == null then null else with_entries(.value = "v") end)'
+                    gh api "repos/$GH_REPO/contents/package.json?ref=$HEAD_SHA" -H "Accept: application/vnd.github.raw" > "$RUNNER_TEMP/head-package.json"
+                    [ "$(jq -S "$norm" package.json)" = "$(jq -S "$norm" "$RUNNER_TEMP/head-package.json")" ] ||
+                      fail "package.json changes more than dependency version strings"
+                    badvals=$(jq -r -n --slurpfile b package.json --slurpfile h "$RUNNER_TEMP/head-package.json" '
+                      [ ("dependencies", "devDependencies") as $s
+                        | ($h[0][$s] // {}) | to_entries[]
+                        | select(.value != $b[0][$s][.key])
+                        | select(.value | test("^[~^]?[0-9]+(\\.[0-9]+){0,2}([-+][0-9A-Za-z.-]+)?$") | not)
+                        | "\($s).\(.key)=\(.value)" ] | .[]')
+                    [ -z "$badvals" ] || fail "package.json value is not a plain version: $badvals"
+                  fi
+
+                  report success "Lockfile/version-only changes"
