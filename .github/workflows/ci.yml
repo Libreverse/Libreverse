@@ -569,7 +569,7 @@ jobs:
               run: |
                   set -euo pipefail
                   health="${DEPLOY_HEALTH_URL:-https://georbreverse.geor.me/up}"
-                  url="${health%/up}/version"
+                  url="${health%/up}/version.txt"
                   for i in $(seq 1 80); do
                     live=$(curl -sS --max-time 15 "${url}?ci=${{ github.run_id }}-$i" || true)
                     echo "attempt $i: live version ${live:0:40}"
